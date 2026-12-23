@@ -1,0 +1,161 @@
+name: Build wxPython Ubuntu 24.04 ARM64 Wheels
+
+on:
+  workflow_dispatch:
+    inputs:
+      versions:
+        description: 'Comma-separated wxPython versions to build (e.g. 4.2.2,4.2.5)'
+        required: true
+        default: '4.2.2,4.2.5'
+      python_version:
+        description: 'Python version (e.g. 3.13)'
+        required: true
+        default: '3.13'
+      release_tag:
+        description: 'Release tag to upload wheels to'
+        required: true
+        default: 'ubuntu-24.04-arm64'
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      versions: ${{ steps.parse.outputs.versions }}
+    steps:
+      - name: Parse versions matrix
+        id: parse
+        run: |
+          VERSIONS_JSON=$(python3 -c 'import json, sys; print(json.dumps([v.strip() for v in sys.argv[1].split(",") if v.strip()]))' "${{ inputs.versions }}")
+          echo "versions=${VERSIONS_JSON}" >> "$GITHUB_OUTPUT"
+          echo "Building wxPython versions: ${VERSIONS_JSON}"
+
+  build:
+    needs: prepare
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        wx_version: ${{ fromJson(needs.prepare.outputs.versions) }}
+
+    env:
+      PYTHONUNBUFFERED: '1'
+      WXPYTHON_BUILD_ARGS: '--release'
+
+    steps:
+      - name: Check runner architecture
+        run: |
+          uname -a
+          nproc
+          lsb_release -a
+
+      - name: Set up Python ${{ inputs.python_version }} (arm64)
+        uses: actions/setup-python@v6
+        with:
+          python-version: '${{ inputs.python_version }}'
+          architecture: 'arm64'
+
+      - name: Install Ubuntu 24.04 wxPython build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            dpkg-dev \
+            patchelf \
+            gettext \
+            freeglut3-dev \
+            libcurl4-openssl-dev \
+            libexpat1-dev \
+            libgl1-mesa-dev \
+            libglu1-mesa-dev \
+            libgtk-3-dev \
+            libjpeg-dev \
+            libnotify-dev \
+            libsdl2-dev \
+            libsm-dev \
+            libtiff-dev \
+            libxtst-dev \
+            libunwind-dev \
+            libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev \
+            libwebkit2gtk-4.1-dev
+
+      - name: Build wxPython ${{ matrix.wx_version }} wheel
+        run: |
+          python -m venv build-venv
+          . build-venv/bin/activate
+          python --version
+          pip install --upgrade pip
+          # Pin setuptools<80 so older wxPython setup.py / build scripts work cleanly on Python 3.13
+          pip install "setuptools>=70.1,<80" wheel "cython>=3.0.10" requests attrdict3 six
+          mkdir -p dist
+          pip wheel \
+            --no-deps \
+            --no-build-isolation \
+            --no-binary wxPython \
+            -v \
+            -w dist \
+            "wxPython==${{ matrix.wx_version }}"
+          ls -lh dist/
+
+      - name: Smoke test built wheel
+        run: |
+          python -m venv test-venv
+          . test-venv/bin/activate
+          pip install --no-deps dist/*.whl
+          python -c "import wx; print(wx.__file__); print(wx.version()); print(wx.PlatformInfo)"
+
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wxpython-${{ matrix.wx_version }}-ubuntu-24.04-arm64
+          path: dist/*.whl
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: ${{ !cancelled() && (success() || failure()) }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download built wheels
+        uses: actions/download-artifact@v4
+        with:
+          pattern: wxpython-*-ubuntu-24.04-arm64
+          path: dist
+          merge-multiple: true
+        continue-on-error: true
+
+      - name: Publish wheels to GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          PYTHON_VER: ${{ inputs.python_version }}
+        run: |
+          shopt -s nullglob
+          wheels=(dist/*.whl)
+          if [ ${#wheels[@]} -eq 0 ]; then
+            echo "No wheels were built; nothing to publish."
+            exit 1
+          fi
+          ls -lh "${wheels[@]}"
+
+          if ! gh release view "$RELEASE_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" \
+              --repo "${{ github.repository }}" \
+              --title "wxPython wheels - Ubuntu 24.04 ARM64 (Python ${PYTHON_VER})" \
+              --notes "Prebuilt wxPython wheels for Ubuntu 24.04 ARM64 (aarch64), compiled natively on GitHub Actions \`ubuntu-24.04-arm\`."
+          fi
+
+          gh release upload "$RELEASE_TAG" "${wheels[@]}" \
+            --repo "${{ github.repository }}" \
+            --clobber
+
+          if [ "${{ needs.build.result }}" != "success" ]; then
+            echo "::warning::Uploaded partial results, but at least one build matrix job failed."
+            exit 1
+          fi
